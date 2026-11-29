@@ -5,20 +5,37 @@ import PinDialog from "./PinDialog";
 import Pagination from "../../components/common/Pagination";
 import { ErrorAlert, Spinner } from "../../components/common/Feedback";
 import { useInterns } from "../../hooks/useInterns";
-import { useTodayAttendance } from "../../hooks/useAttendance";
+import { useAttendance, useTodayAttendance } from "../../hooks/useAttendance";
 import { useDashboardSummary } from "../../hooks/useDashboard";
 import { useDebounce } from "../../hooks/useDebounce";
-import { canRecordAttendance } from "../../utils/permissions";
-import { formatTime, getAttendanceState } from "../../utils/attendance";
+import { shiftDay, useCompanyDay } from "../../hooks/useCompanyDay";
+import {
+  canCorrectAttendance,
+  canRecordAttendance,
+} from "../../utils/permissions";
+import {
+  formatTime,
+  getAttendanceState,
+  todayInCompanyTz,
+} from "../../utils/attendance";
+import { formatDate } from "../../utils/format";
 
 const LIMIT = 10; // interns per page
 const TODAY_LOOKUP_LIMIT = 100; // today's records fetched once and matched to interns by id
+const LOOKBACK_DAYS = 14; // how far back to look for missed sign-outs
 
 const STATE_BADGE = {
   NOT_SIGNED_IN: { label: "Not signed in", cls: "bg-slate-100 text-slate-600" },
   SIGNED_IN: { label: "Here now", cls: "bg-green-100 text-green-700" },
   SIGNED_OUT: { label: "Signed out", cls: "bg-blue-100 text-blue-700" },
 };
+
+/** Calendar day (YYYY-MM-DD, company timezone) a record belongs to. */
+function recordDay(r) {
+  if (r.date) return String(r.date).slice(0, 10);
+  if (r.signInAt) return todayInCompanyTz(new Date(r.signInAt));
+  return "";
+}
 
 function StatCard({ label, value }) {
   return (
@@ -32,12 +49,18 @@ function StatCard({ label, value }) {
 export default function TodayAttendancePage() {
   const staff = useAuthStore((s) => s.staff);
   const canMark = canRecordAttendance(staff?.role);
+  const canFix = canCorrectAttendance(staff?.role);
 
   const [search, setSearch] = useState("");
   const debouncedSearch = useDebounce(search, 400);
   const [page, setPage] = useState(1);
   const [selected, setSelected] = useState(null); // { intern, action }
   const [notice, setNotice] = useState("");
+
+  // Company-timezone "today" lives in state (see useCompanyDay); the rest is pure string math
+  const todayStr = useCompanyDay();
+  const yesterdayStr = shiftDay(todayStr, -1);
+  const lookbackStr = shiftDay(todayStr, -LOOKBACK_DAYS);
 
   // 1) Who exists (active interns, server-side search + pagination)
   const interns = useInterns({
@@ -46,16 +69,42 @@ export default function TodayAttendancePage() {
     search: debouncedSearch,
     status: "ACTIVE",
   });
-
-  // 2) Who has a record today (matched to interns by id below)
+  // 2) Records for today
   const today = useTodayAttendance({ page: 1, limit: TODAY_LOOKUP_LIMIT });
-  // 3) Headline numbers straight from the API
+  // 3) Earlier days, to spot sign-ins that were never signed out
+  const past = useAttendance({
+    startDate: lookbackStr,
+    endDate: yesterdayStr,
+    page: 1,
+    limit: 100,
+  });
+  // 4) Headline numbers straight from the API
   const summary = useDashboardSummary();
 
+  // Only records that really belong to TODAY decide the state. An old open record
+  // must never make an intern look "signed in" today or hide the Sign in button.
   const recordsByIntern = useMemo(
-    () => new Map((today.data?.items ?? []).map((r) => [r.internId, r])),
-    [today.data],
+    () =>
+      new Map(
+        (today.data?.items ?? [])
+          .filter((r) => recordDay(r) === todayStr)
+          .map((r) => [r.internId, r]),
+      ),
+    [today.data, todayStr],
   );
+
+  // internId -> their most recent earlier record that has a sign-in but no sign-out
+  const missedSignOut = useMemo(() => {
+    const map = new Map();
+    for (const r of past.data?.items ?? []) {
+      const day = recordDay(r);
+      if (r.signInAt && !r.signOutAt && day && day < todayStr) {
+        const prev = map.get(r.internId);
+        if (!prev || recordDay(prev) < day) map.set(r.internId, r);
+      }
+    }
+    return map;
+  }, [past.data, todayStr]);
 
   useEffect(() => {
     if (!notice) return;
@@ -125,7 +174,7 @@ export default function TodayAttendancePage() {
       {lookupIncomplete && (
         <p className="mb-4 rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800">
           Only the first {TODAY_LOOKUP_LIMIT} of {today.data.meta.total} records
-          for today were loaded, so some statuses below may be wrong. Raise
+          were loaded, so some statuses below may be wrong. Raise
           TODAY_LOOKUP_LIMIT or ask the backend for a today endpoint.
         </p>
       )}
@@ -147,6 +196,10 @@ export default function TodayAttendancePage() {
               const record = recordsByIntern.get(intern.id);
               const state = getAttendanceState(record);
               const badge = STATE_BADGE[state];
+              const missed =
+                state === "NOT_SIGNED_IN"
+                  ? missedSignOut.get(intern.id)
+                  : undefined;
               const dialogIntern = { id: intern.id, fullName: intern.fullName };
 
               return (
@@ -173,6 +226,22 @@ export default function TodayAttendancePage() {
                           ` · Out ${formatTime(record.signOutAt)}`}
                         {record.recordedBy?.fullName &&
                           ` · Recorded by ${record.recordedBy.fullName}`}
+                      </p>
+                    )}
+                    {missed && (
+                      <p className="mt-1 text-xs text-amber-700">
+                        Missed sign-out on {formatDate(missed.date)}.{" "}
+                        {canFix ? (
+                          <Link
+                            to={`/attendance/${missed.id}`}
+                            className="font-medium underline"
+                          >
+                            Fix record
+                          </Link>
+                        ) : (
+                          "Ask an administrator to correct it."
+                        )}{" "}
+                        You can still sign them in for today.
                       </p>
                     )}
                   </div>
